@@ -49,6 +49,17 @@ Agent 最常见的下载源是 GitHub，但短效签名 URL 远不止 GitHub；O
 
 实测（本机路径，5.9MB release asset）：通用 16 分片 116.9s → GitHub 4 分片 **75.6s**（快 35%），字节与 curl 下载逐字节一致。注意这条路径本身到 GitHub CDN 很慢，curl 单连接也要 67s；代码优化的是"别让慢路径更慢"，不是物理带宽。
 
+## 本地多路复用中继（不改客户端就加速）
+
+```sh
+opendrain relay --listen 127.0.0.1:8787 --workers 16
+curl -o big.bin http://127.0.0.1:8787/https://example.com/big.bin
+```
+
+对任意 HTTP 客户端透明：一条请求被拆成最多 16 条到源站的 Range 并发，再按序流回。
+源站不支持 Range 或文件 <4MB 时自动退回单流。默认拒绝私有地址（`--allow-private` 可开）。
+实测 16MB、单连接限速 2MB/s：**8.61s → 0.03s**，字节一致。详见 [docs/relay.md](docs/relay.md)。
+
 ## 大文件（>1GB）与 Elastic Flow
 
 - **Elastic Flow 调度**：大分片跑 bulk、尾部自动二分（尾部分片）；运行中的分片

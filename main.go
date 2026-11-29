@@ -10,6 +10,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -22,6 +24,7 @@ import (
 	"opendrain/internal/backend"
 	"opendrain/internal/core"
 	"opendrain/internal/dap"
+	"opendrain/internal/relay"
 )
 
 //go:embed skills/opendrain/SKILL.md
@@ -63,6 +66,8 @@ func main() {
 		runAct(os.Args[2:])
 	case "dap":
 		runDAP(os.Args[2:])
+	case "relay":
+		runRelay(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", os.Args[1])
 		usage()
@@ -89,6 +94,9 @@ Usage:
                  [--mirror URL]... [--backend auto|native|aria2] [--no-resume]
                          download via the action layer (agent-facing entry point)
   opendrain install          install the opendrain skill into agent configs
+  opendrain relay [--listen ADDR] [--workers N] [--allow-private]
+                         local multiplexing reverse proxy: one client request
+                         becomes N parallel Range requests to the origin
   opendrain dap                         serve DAP v1 (NDJSON on stdin/stdout)
   opendrain --version | --help
 
@@ -190,6 +198,34 @@ func runFetch(args []string) {
 	close(done)
 	emit(res)
 	if !res.OK {
+		os.Exit(1)
+	}
+}
+
+// runRelay serves the local multiplexing reverse proxy. Point any HTTP client
+// at http://127.0.0.1:PORT/<origin-url> and one request is fanned out into
+// parallel Range requests upstream.
+func runRelay(args []string) {
+	fs := flag.NewFlagSet("relay", flag.ExitOnError)
+	listenF := fs.String("listen", relay.DefaultListen, "loopback address to bind")
+	workersF := fs.Int("workers", 8, "max concurrent origin connections (1-16)")
+	allowPrivate := fs.Bool("allow-private", false, "allow proxying to private/loopback addresses")
+	_ = fs.Parse(args)
+
+	r := relay.New(relay.Options{
+		Workers:      *workersF,
+		AllowPrivate: *allowPrivate,
+		Logf:         func(f string, v ...any) { fmt.Fprintf(os.Stderr, "[opendrain-relay] "+f+"\n", v...) },
+	})
+	ln, err := net.Listen("tcp", *listenF)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "relay: listen %s: %v\n", *listenF, err)
+		os.Exit(1)
+	}
+	fmt.Fprintf(os.Stderr, "[opendrain-relay] listening on http://%s/<origin-url>\n", ln.Addr())
+	srv := &http.Server{Handler: r}
+	if err := srv.Serve(ln); err != nil {
+		fmt.Fprintf(os.Stderr, "relay: %v\n", err)
 		os.Exit(1)
 	}
 }

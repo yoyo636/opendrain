@@ -87,7 +87,7 @@ func (n *Native) Cancel(id string) error { return cancelByID(id) }
 type dlPlan struct {
 	mode    string
 	total   int64 // -1 = unknown
-	chunks  []core.Chunk
+	plan    *elasticPlan
 	workers int
 }
 
@@ -111,86 +111,164 @@ func (n *Native) Start(ctx context.Context, st *core.State, store *core.Store) e
 	if perr != nil {
 		return perr
 	}
+	begin := time.Now()
 
-	prog := newProgress(plan.chunks)
+	prog := newProgressN(len(plan.plan.chunks))
 	gctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	trackCancel(st.ID, cancel)
 
-	workers := plan.workers
-	if workers < 1 {
-		workers = 1
+	// Worker goroutines are fixed, but how many may be *in flight* is a
+	// control loop (AIMD). Start at the plan's worker count and let the
+	// controller move within [1, maxChunks].
+	maxWorkers := plan.workers
+	if maxWorkers < 1 {
+		maxWorkers = 1
 	}
-	if workers > len(plan.chunks) {
-		workers = len(plan.chunks)
+	if maxWorkers > maxChunks {
+		maxWorkers = maxChunks
 	}
+	if maxWorkers > len(plan.plan.chunks) && len(plan.plan.chunks) > 0 {
+		maxWorkers = len(plan.plan.chunks)
+	}
+	cur := maxWorkers
+	sem := newDynamicSemaphore(maxWorkers, cur)
+	floor := &rateFloor{}
 
 	var (
 		wg       sync.WaitGroup
 		errMu    sync.Mutex
 		firstErr error
+		errCount int
 	)
-	work := make(chan int)
 	fail := func(e error) {
 		errMu.Lock()
 		if firstErr == nil {
 			firstErr = e
 		}
+		errCount++
 		errMu.Unlock()
 		cancel()
 	}
-	for w := 0; w < workers; w++ {
+
+	// drained is closed once no chunk is left. Workers select on it so a
+	// lowered concurrency limit can never strand a worker that has no work.
+	drained := make(chan struct{})
+	var drainOnce sync.Once
+	markDrained := func() { drainOnce.Do(func() { close(drained) }) }
+
+	for w := 0; w < maxWorkers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for idx := range work {
-				if gctx.Err() != nil {
+			for {
+				select {
+				case <-gctx.Done():
+					return
+				case <-drained:
+					return
+				default:
+				}
+				if !sem.tryAcquire() {
+					select {
+					case <-gctx.Done():
+						return
+					case <-drained:
+						return
+					case <-time.After(10 * time.Millisecond):
+					}
+					continue
+				}
+				idx, ch, ok := plan.plan.claim(prog.chunkDone)
+				if !ok {
+					sem.release()
+					markDrained()
 					return
 				}
-				if e := n.runChunk(gctx, f, idx, plan, urls, prog); e != nil {
-					fail(e)
-					return
+				e := n.runChunk(gctx, f, idx, ch, plan, urls, prog, floor)
+				sem.release()
+				if e == nil {
+					if plan.plan.remaining(prog.chunkDone) == 0 {
+						markDrained()
+					}
+					continue
 				}
+				var slow *slowChunkError
+				if errors.As(e, &slow) {
+					// Preempted: hand the remainder to faster workers. This is
+					// the scheduler working as intended, not a failure, so it
+					// must not drive the AIMD concurrency down.
+					plan.plan.splitClaimed(slow.idx, slow.done)
+					continue
+				}
+				fail(e)
+				return
 			}
 		}()
 	}
-	// Feeder: skip chunks already complete from a previous session, hand the
-	// rest to whichever worker is free. Unbuffered so a cancelled download
-	// never blocks closing the channel.
-	go func() {
-		defer close(work)
-		for i := range plan.chunks {
-			ch := plan.chunks[i]
-			if ch.Size() >= 0 && prog.chunkDone(i) >= ch.Size() {
-				continue
-			}
-			select {
-			case work <- i:
-			case <-gctx.Done():
-				return
-			}
-		}
-	}()
 
+	// Controller tick is deliberately short and independent of the progress
+	// save interval: control decisions must not wait 2s on a large file, and
+	// the fast phase of a download can be over before the first save tick.
 	done := make(chan struct{})
-	var saverWG sync.WaitGroup
-	saverWG.Add(1)
+	var ctlWG sync.WaitGroup
+	ctlWG.Add(1)
 	go func() {
-		defer saverWG.Done()
-		interval := smallProgressInterval
+		defer ctlWG.Done()
+		saveEvery := smallProgressInterval
 		if plan.total >= githubLargeSize {
-			interval = largeProgressInterval
+			saveEvery = largeProgressInterval
 		}
-		t := time.NewTicker(interval)
-		defer t.Stop()
+		control := time.NewTicker(controlInterval)
+		defer control.Stop()
+		saver := time.NewTicker(saveEvery)
+		defer saver.Stop()
+		sampler := &throughputSampler{}
 		for {
 			select {
 			case <-done:
 				return
 			case <-gctx.Done():
 				return
-			case <-t.C:
+			case <-saver.C:
 				saveProgress(st, store, prog, plan)
+			case <-control.C:
+				total, _ := prog.snapshot()
+				rate, prev := sampler.sample(time.Now(), total)
+				errMu.Lock()
+				errs := errCount
+				errMu.Unlock()
+
+				next := nextConcurrency(cur, 1, maxWorkers, rate, prev, errs)
+				switch {
+				case next > cur:
+					for i := 0; i < next-cur; i++ {
+						sem.grow()
+					}
+				case next < cur:
+					for i := 0; i < cur-next; i++ {
+						sem.shrink()
+					}
+				}
+				cur = next
+
+				// Publish the per-chunk floor: a fair share is the aggregate
+				// rate divided by active workers; a chunk below a quarter of
+				// that is dragging the tail and gets preempted.
+				if rate > 0 && cur > 0 {
+					floor.setFloor(floor.peak.Load() / int64(fairShareFraction))
+				}
+
+				// Tail splitting: only when few chunks remain unclaimed, and
+				// never on a download that is already finishing (small files
+				// would pay double requests for nothing).
+				if time.Since(begin) > time.Second &&
+					plan.plan.remaining(prog.chunkDone) <= tailSplitFactor*maxWorkers {
+					plan.plan.splitLargest()
+				}
+				if plan.plan.remaining(prog.chunkDone) == 0 {
+					markDrained()
+				}
 			}
 		}
 	}()
@@ -198,7 +276,7 @@ func (n *Native) Start(ctx context.Context, st *core.State, store *core.Store) e
 	wg.Wait()
 	cancel() // in case it's still set
 	close(done)
-	saverWG.Wait()
+	ctlWG.Wait()
 	saveProgress(st, store, prog, plan) // final authoritative snapshot
 
 	if ctx.Err() != nil {
@@ -221,7 +299,7 @@ func (n *Native) Start(ctx context.Context, st *core.State, store *core.Store) e
 		st.Total = 0
 	}
 	st.Done = got
-	st.Chunks = plan.chunks
+	st.Chunks = plan.plan.snapshot()
 	for i := range st.Chunks {
 		if st.Chunks[i].Size() >= 0 {
 			st.Chunks[i].Done = st.Chunks[i].Size()
@@ -267,13 +345,14 @@ func planDownload(ctx context.Context, st *core.State, f *os.File) (dlPlan, erro
 				end = total - 1
 			}
 			return dlPlan{mode: core.ModeSingle, total: total,
-				chunks: []core.Chunk{{Start: 0, End: end}}, workers: 1}, nil
+				plan: newElasticPlan(total, []core.Chunk{{Start: 0, End: end}}), workers: 1}, nil
 		}
 		workers := workerCount(total, github)
 		chunks := rangedChunks(total, workers)
 		st.Mode, st.Chunks, st.Total, st.Done = core.ModeRanged, chunks, total, 0
 		_ = f.Truncate(total)
-		return dlPlan{mode: core.ModeRanged, total: total, chunks: chunks, workers: workers}, nil
+		return dlPlan{mode: core.ModeRanged, total: total,
+			plan: newElasticPlan(total, chunks), workers: workers}, nil
 	}
 
 	if st.Mode == core.ModeRanged && len(st.Chunks) > 0 && total >= 0 && st.Total == total && partSize == total {
@@ -287,7 +366,8 @@ func planDownload(ctx context.Context, st *core.State, f *os.File) (dlPlan, erro
 		if workers < 1 {
 			workers = 1
 		}
-		return dlPlan{mode: core.ModeRanged, total: total, chunks: st.Chunks, workers: workers}, nil
+		return dlPlan{mode: core.ModeRanged, total: total,
+			plan: newElasticPlan(total, st.Chunks), workers: workers}, nil
 	}
 	// Single-stream and unknown-size downloads cannot be resumed reliably:
 	// a server that ignores Range has no way to continue from an offset. A
@@ -295,8 +375,7 @@ func planDownload(ctx context.Context, st *core.State, f *os.File) (dlPlan, erro
 	return fresh()
 }
 
-func (n *Native) runChunk(ctx context.Context, f *os.File, idx int, plan dlPlan, urls []string, prog *progress) error {
-	ch := plan.chunks[idx]
+func (n *Native) runChunk(ctx context.Context, f *os.File, idx int, ch core.Chunk, plan dlPlan, urls []string, prog *progress, floor *rateFloor) error {
 	unknown := ch.End < 0
 	whole := ch.Start == 0 && (unknown || ch.End == plan.total-1)
 	maxAttempts := len(urls) * attemptsPerURL
@@ -339,7 +418,7 @@ func (n *Native) runChunk(ctx context.Context, f *os.File, idx int, plan dlPlan,
 		if !unknown {
 			remaining = ch.End - start + 1
 		}
-		written, werr := copyChunk(f, body, start, remaining, prog, idx)
+		written, werr := copyChunk(f, body, start, remaining, prog, idx, effDone, floor)
 		body.Close()
 		if werr != nil {
 			if errors.Is(werr, errFatal) {
@@ -412,8 +491,10 @@ func truncateSnippet(b []byte) string {
 
 var errFatal = errors.New("fatal")
 
-func copyChunk(f *os.File, body io.Reader, start, remaining int64, prog *progress, idx int) (int64, error) {
-	buf := make([]byte, copyBufferSize)
+func copyChunk(f *os.File, body io.Reader, start, remaining int64, prog *progress, idx int, doneBase int64, floor *rateFloor) (int64, error) {
+	buf := getBuffer()
+	defer putBuffer(buf)
+	begin := time.Now()
 	var written int64
 	var pending int64 // not yet published to the shared progress counter
 	publish := func() {
@@ -423,6 +504,22 @@ func copyChunk(f *os.File, body io.Reader, start, remaining int64, prog *progres
 		}
 	}
 	defer publish() // never lose the tail on a clean return
+	// Report this chunk's overall rate on the way out, including chunks that
+	// finished before the first preemption window: that is how the floor
+	// learns what "fast" looks like on this link.
+	defer func() {
+		if elapsed := time.Since(begin).Seconds(); elapsed > 0 && written > 0 {
+			floor.observe(int64(float64(written) / elapsed))
+		}
+	}()
+
+	// Slow-flow preemption: sample this chunk's rate over rateWindow. If it
+	// stays below the controller's floor, bail out with a typed error so the
+	// scheduler splits the remainder and faster workers take it.
+	windowStart := time.Now()
+	var windowBytes int64
+	checked := floor != nil
+
 	for remaining < 0 || written < remaining {
 		toRead := len(buf)
 		if remaining > 0 && int64(toRead) > remaining-written {
@@ -435,8 +532,22 @@ func copyChunk(f *os.File, body io.Reader, start, remaining int64, prog *progres
 			}
 			written += int64(nr)
 			pending += int64(nr)
+			windowBytes += int64(nr)
 			if pending >= progressBatch {
 				publish()
+			}
+			if checked {
+				if elapsed := time.Since(windowStart); elapsed >= preemptWindow {
+					rate := float64(windowBytes) / elapsed.Seconds()
+					if min := float64(floor.get()); min > 0 && rate < min {
+						prog.addChunk(idx, pending)
+						pending = 0
+						return written, &slowChunkError{idx: idx, done: doneBase + written}
+					}
+					prog.addChunk(idx, pending)
+					pending = 0
+					windowStart, windowBytes = time.Now(), 0
+				}
 			}
 		}
 		if er == io.EOF {
@@ -499,22 +610,44 @@ type progress struct {
 	done []int64
 }
 
-func newProgress(chunks []core.Chunk) *progress {
-	p := &progress{done: make([]int64, len(chunks))}
-	for i, c := range chunks {
-		p.done[i] = c.Done
+func newProgressN(n int) *progress {
+	if n < 0 {
+		n = 0
 	}
-	return p
+	return &progress{done: make([]int64, n)}
 }
 
-func (p *progress) chunkDone(i int) int64 { p.mu.Lock(); defer p.mu.Unlock(); return p.done[i] }
+// grow extends the counter array. Tail splitting and slow-flow preemption
+// append chunks at runtime, so the array must be able to grow.
+func (p *progress) grow(n int) {
+	p.mu.Lock()
+	for len(p.done) < n {
+		p.done = append(p.done, 0)
+	}
+	p.mu.Unlock()
+}
+
+func (p *progress) chunkDone(i int) int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if i < 0 || i >= len(p.done) {
+		return 0
+	}
+	return p.done[i]
+}
 func (p *progress) addChunk(i int, n int64) {
 	p.mu.Lock()
+	for i >= len(p.done) {
+		p.done = append(p.done, 0)
+	}
 	p.done[i] += n
 	p.mu.Unlock()
 }
 func (p *progress) setChunk(i int, v int64) {
 	p.mu.Lock()
+	for i >= len(p.done) {
+		p.done = append(p.done, 0)
+	}
 	p.done[i] = v
 	p.mu.Unlock()
 }
@@ -538,11 +671,14 @@ func saveProgress(st *core.State, store *core.Store, prog *progress, plan dlPlan
 	if plan.total > 0 {
 		cp.Total = plan.total
 	}
-	if len(plan.chunks) > 0 {
-		cs := make([]core.Chunk, len(plan.chunks))
-		copy(cs, plan.chunks)
+	if plan.plan != nil {
+		cs := plan.plan.snapshot()
+		prog.grow(len(cs))
+		_, dn = prog.snapshot()
 		for i := range cs {
-			cs[i].Done = dn[i]
+			if i < len(dn) {
+				cs[i].Done = dn[i]
+			}
 		}
 		cp.Chunks = cs
 	} else {

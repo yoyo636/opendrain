@@ -69,9 +69,10 @@ opendrain fetch --url URL --target PATH \
   rotates (HuggingFace/xet, S3, CloudFront). Pass the SAME key when refreshing
   the link, otherwise the new URL looks like a new task and loses progress.
   GitHub and known HF hosts are canonicalised automatically.
-- `backend` (default auto): native (up to 16 workers, small work units, zero
-  subprocess overhead) is the default; `aria2` is available if installed. Both
-  have the same CLI and semantics.
+- `backend` (default auto): native (up to 16 workers, small work units,
+  elastic tail splitting and slow-connection preemption, zero subprocess
+  overhead) is the default; `aria2` is available if installed. Both have the
+  same CLI and semantics.
 
 Result on success is one JSON object:
 
